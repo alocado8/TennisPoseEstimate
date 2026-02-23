@@ -5,14 +5,17 @@ Usage:
     python setup_env.py            # full install
     python setup_env.py --check    # verify install only
 
-Handles the Python 3.12 setuptools/pkg_resources breakage that affects
-openmim and many OpenMMLab packages.
+Handles:
+  - Python 3.12 setuptools/pkg_resources breakage
+  - Pre-built mmcv wheel selection (auto-detects CUDA & torch)
+  - Strict install ordering (setuptools → mmengine → mmcv → mmdet → mmpose)
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 
@@ -46,90 +49,176 @@ def _pip(*args: str, check: bool = True) -> subprocess.CompletedProcess:
 
 
 # ──────────────────────────────────────────────────────────────────────────
-# Step 0: fix setuptools for Python ≥ 3.12
+# Detect CUDA / torch versions for mmcv wheel selection
+# ──────────────────────────────────────────────────────────────────────────
+def _detect_torch_cuda() -> tuple[str, str]:
+    """Return (torch_ver, cuda_tag) for the mmcv wheel index URL.
+
+    Examples of returned pairs:
+        ("2.4", "cu121"),  ("2.5", "cu124"),  ("2.1", "cu118")
+    """
+    try:
+        out = subprocess.check_output(
+            [sys.executable, "-c",
+             "import torch; print(torch.__version__); print(torch.version.cuda or 'cpu')"],
+            text=True,
+        ).strip().splitlines()
+        torch_raw = out[0]  # e.g. "2.5.1+cu124"
+        cuda_raw = out[1]   # e.g. "12.4" or "cpu"
+    except Exception:
+        return "2.4", "cu121"  # safe default for recent Colab
+
+    # Torch major.minor
+    m = re.match(r"(\d+\.\d+)", torch_raw)
+    torch_ver = m.group(1) if m else "2.4"
+
+    # CUDA tag
+    if cuda_raw == "cpu":
+        cuda_tag = "cpu"
+    else:
+        cuda_tag = "cu" + cuda_raw.replace(".", "")  # "12.4" → "cu124"
+
+    return torch_ver, cuda_tag
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Step 0: fix setuptools BEFORE anything else
 # ──────────────────────────────────────────────────────────────────────────
 def fix_setuptools() -> None:
-    """Upgrade setuptools so pkg_resources works on Python 3.12+.
+    """Force-replace setuptools so pkg_resources works on Python 3.12+.
 
     Python 3.12 removed ``pkgutil.ImpImporter``.  Old setuptools (<70)
-    still references it through ``pkg_resources``, which crashes any tool
-    that does ``import setuptools`` — including openmim.
+    still references it, crashing any tool that does ``import setuptools``.
+    We use ``--force-reinstall`` because a plain ``--upgrade`` may no-op
+    if pip thinks the constraint is already satisfied.
     """
     if sys.version_info >= (3, 12):
-        print("\n[0/4] Upgrading setuptools for Python 3.12+ compatibility …")
-        _pip("install", "--upgrade", "setuptools>=70.0", "-q")
+        print("\n[0/5] Force-upgrading setuptools for Python 3.12+ …")
+        _pip("install", "--force-reinstall", "--no-cache-dir",
+             "setuptools>=75.0", "-q")
     else:
-        print("\n[0/4] Python <3.12 — setuptools OK, skipping upgrade.")
+        print("\n[0/5] Python <3.12 — setuptools OK.")
 
 
 # ──────────────────────────────────────────────────────────────────────────
-# Step 1: pip requirements
+# Step 1: pip requirements (NO openmim — it re-pulls broken setuptools)
 # ──────────────────────────────────────────────────────────────────────────
 def install_pip_requirements() -> None:
-    print("\n[1/4] Installing pip requirements …")
+    print("\n[1/5] Installing pip requirements …")
     _pip("install", "-r", "requirements.txt", "-q")
 
 
 # ──────────────────────────────────────────────────────────────────────────
-# Step 2: OpenMMLab via mim (with pip fallback)
+# Step 2: OpenMMLab — strict order, pre-built mmcv wheel
 # ──────────────────────────────────────────────────────────────────────────
 def install_openmmlab() -> None:
-    print("\n[2/4] Installing OpenMMLab packages …")
-    packages = ["mmengine>=0.10", "mmcv>=2.1", "mmdet>=3.2", "mmpose>=1.3"]
+    """Install mmengine → mmcv (pre-built) → mmdet → mmpose in order."""
+    torch_ver, cuda_tag = _detect_torch_cuda()
+    print(f"\n[2/5] Installing OpenMMLab (torch={torch_ver}, cuda={cuda_tag}) …")
 
-    # Try mim first — it handles config/model registry integration
-    try:
-        _run([sys.executable, "-m", "mim", "install", "--no-cache-dir", packages[0]])
-        for pkg in packages[1:]:
-            _run([sys.executable, "-m", "mim", "install", "--no-cache-dir", pkg])
-        return
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        print("  ⚠  mim install failed — falling back to direct pip install …")
+    # The wheel index URL pattern:
+    # https://download.openmmlab.com/mmcv/dist/{cuda_tag}/torch{torch_ver}/index.html
+    mmcv_index = (
+        f"https://download.openmmlab.com/mmcv/dist/{cuda_tag}/torch{torch_ver}/index.html"
+    )
+    print(f"  mmcv wheel index: {mmcv_index}")
 
-    # Fallback: install from PyPI + OpenMMLab index
-    for pkg in packages:
-        _pip(
-            "install", pkg,
-            "-f", "https://download.openmmlab.com/mmcv/dist/cu121/torch2.1/index.html",
-            "-q",
+    # 2a. mmengine (pure-Python, no build issues)
+    _pip("install", "mmengine>=0.10", "-q")
+
+    # 2b. mmcv — MUST use pre-built wheel (C++ extensions)
+    #     Try the exact torch version first, fall back to nearby versions
+    installed = False
+    versions_to_try = [torch_ver]
+    major, minor = torch_ver.split(".")
+    # Also try adjacent minor versions as fallback
+    for delta in [1, -1, 2]:
+        alt = f"{major}.{int(minor) + delta}"
+        if alt not in versions_to_try:
+            versions_to_try.append(alt)
+
+    for tv in versions_to_try:
+        idx = f"https://download.openmmlab.com/mmcv/dist/{cuda_tag}/torch{tv}/index.html"
+        result = _pip(
+            "install", "mmcv>=2.1",
+            "-f", idx,
+            "--no-cache-dir", "-q",
             check=False,
         )
+        if result.returncode == 0:
+            installed = True
+            break
+        print(f"  mmcv wheel not found for torch{tv}/{cuda_tag}, trying next …")
+
+    if not installed:
+        print("  ⚠ Pre-built mmcv wheel not found. Trying source build …")
+        _pip("install", "mmcv>=2.1", "--no-cache-dir", "-q", check=False)
+
+    # 2c. mmdet (depends on mmengine + mmcv)
+    _pip("install", "mmdet>=3.2", "--no-cache-dir", "-q")
+
+    # 2d. mmpose (depends on mmengine + mmcv + mmdet)
+    _pip("install", "mmpose>=1.3", "--no-cache-dir", "-q")
 
 
 # ──────────────────────────────────────────────────────────────────────────
 # Step 3: download checkpoints
 # ──────────────────────────────────────────────────────────────────────────
 def download_checkpoints() -> None:
-    print("\n[3/4] Downloading model checkpoints …")
+    print("\n[3/5] Downloading model checkpoints …")
     os.makedirs("checkpoints", exist_ok=True)
     for name, info in CHECKPOINTS.items():
         dest = os.path.join("checkpoints", info["filename"])
         if os.path.isfile(dest):
-            print(f"  ✓ {name} already exists, skipping.")
+            print(f"  {name} already present, skipping.")
             continue
         print(f"  Downloading {name} …")
         _run(["wget", "-q", "--show-progress", "-O", dest, info["url"]], check=False)
 
 
 # ──────────────────────────────────────────────────────────────────────────
-# Step 4: verify
+# Step 4: download RTMPose / RTMDet configs from installed packages
+# ──────────────────────────────────────────────────────────────────────────
+def ensure_configs() -> None:
+    """Verify that config files are reachable inside installed packages."""
+    print("\n[4/5] Checking model configs …")
+    script = (
+        "from mmengine.utils.package_utils import get_installed_path; "
+        "import pathlib; "
+        "for pkg in ['mmdet','mmpose']: "
+        "  p = pathlib.Path(get_installed_path(pkg)) / '.mim' / 'configs'; "
+        "  n = len(list(p.rglob('*.py'))) if p.exists() else 0; "
+        "  print(f'  {pkg}: {n} configs under {p}')"
+    )
+    _run([sys.executable, "-c", script], check=False)
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Step 5: verify (runs in subprocess to avoid stale in-process modules)
 # ──────────────────────────────────────────────────────────────────────────
 def verify() -> None:
-    print("\n[4/4] Verification")
-    print("─" * 40)
-    for lib in ("setuptools", "mmengine", "mmcv", "mmdet", "mmpose", "torch", "cv2", "numpy"):
-        try:
-            mod = __import__(lib)
-            ver = getattr(mod, "__version__", "OK")
-            print(f"  {lib:14s} {ver}")
-        except ImportError:
-            print(f"  {lib:14s} ✗ NOT INSTALLED")
-    # Check checkpoints
+    print("\n[5/5] Verification")
+    print("-" * 44)
+
+    # Run version checks in a clean subprocess (avoids stale cached imports)
+    script = (
+        "libs = ['setuptools','mmengine','mmcv','mmdet','mmpose','torch','cv2','numpy']\n"
+        "for lib in libs:\n"
+        "    try:\n"
+        "        mod = __import__(lib)\n"
+        "        ver = getattr(mod, '__version__', 'OK')\n"
+        "        print(f'  {lib:14s} {ver}')\n"
+        "    except Exception as e:\n"
+        "        print(f'  {lib:14s} FAILED ({e.__class__.__name__})')\n"
+    )
+    _run([sys.executable, "-c", script], check=False)
+
+    # Check checkpoints (this is fine in-process)
     for name, info in CHECKPOINTS.items():
         dest = os.path.join("checkpoints", info["filename"])
-        status = "✓" if os.path.isfile(dest) else "✗ MISSING"
+        status = "present" if os.path.isfile(dest) else "MISSING"
         print(f"  ckpt/{name:10s} {status}")
-    print("─" * 40)
+    print("-" * 44)
 
 
 def main() -> None:
@@ -145,8 +234,9 @@ def main() -> None:
     install_pip_requirements()
     install_openmmlab()
     download_checkpoints()
+    ensure_configs()
     verify()
-    print("\n✓ Setup complete.")
+    print("\nSetup complete.")
 
 
 if __name__ == "__main__":
