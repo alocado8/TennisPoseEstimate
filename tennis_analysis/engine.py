@@ -14,7 +14,7 @@ Typical usage::
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -96,14 +96,14 @@ class InferenceEngine:
     def _init_detector(self) -> None:
         from mmdet.apis import init_detector
         cfg = self._det_cfg or self._find_config("mmdet", "rtmdet_m")
-        ckpt = self._det_ckpt or self._find_checkpoint("rtmdet_m")
+        ckpt = self._det_ckpt or self._find_checkpoint("rtmdet")
         logger.info("Loading detector  cfg=%s  ckpt=%s", cfg, ckpt)
         self._det_model = init_detector(cfg, ckpt, device=self.device)
 
     def _init_pose_estimator(self) -> None:
         from mmpose.apis import init_model as init_pose_model
-        cfg = self._pose_cfg or self._find_config("mmpose", "td-hm_ViTPose-large")
-        ckpt = self._pose_ckpt or self._find_checkpoint("td-hm_ViTPose-large")
+        cfg = self._pose_cfg or self._find_config("mmpose", "rtmpose")
+        ckpt = self._pose_ckpt or self._find_checkpoint("rtmpose")
         logger.info("Loading pose model  cfg=%s  ckpt=%s", cfg, ckpt)
         self._pose_model = init_pose_model(cfg, ckpt, device=self.device)
 
@@ -114,17 +114,16 @@ class InferenceEngine:
     # ── helpers ───────────────────────────────────────────────────────────
     @staticmethod
     def _find_config(package: str, prefix: str) -> str:
-        """Search mim's default config dirs for a matching config file."""
-        try:
-            import mmengine
-            pkg_path = Path(mmengine.utils.package_utils.get_installed_path(package))
-        except Exception:
-            pkg_path = None
+        """Search installed package configs for a matching config file."""
+        search_dirs: list[Path] = [Path("configs")]
 
-        # Also search a local configs/ directory
-        search_dirs = [Path("configs"), Path("checkpoints")]
-        if pkg_path is not None:
+        # Search inside the installed package (mim layout)
+        try:
+            from mmengine.utils.package_utils import get_installed_path
+            pkg_path = Path(get_installed_path(package))
             search_dirs.insert(0, pkg_path / ".mim" / "configs")
+        except Exception:
+            pass
 
         for d in search_dirs:
             if not d.exists():
@@ -132,21 +131,23 @@ class InferenceEngine:
             for p in sorted(d.rglob("*.py")):
                 if prefix in p.stem:
                     return str(p)
+
         raise FileNotFoundError(
             f"Cannot find config matching '{prefix}' for {package}. "
-            "Run setup_env.py first or pass explicit paths."
+            "Run setup_env.py first or pass explicit --det-config / --pose-config paths."
         )
 
     @staticmethod
     def _find_checkpoint(prefix: str) -> str:
+        """Find a .pth file under checkpoints/ whose name contains *prefix*."""
         ckpt_dir = Path("checkpoints")
         if ckpt_dir.exists():
             for p in sorted(ckpt_dir.rglob("*.pth")):
-                if prefix.split("_")[0] in p.stem:
+                if prefix in p.stem:
                     return str(p)
         raise FileNotFoundError(
             f"Cannot find checkpoint matching '{prefix}' under checkpoints/. "
-            "Run setup_env.py first or pass explicit paths."
+            "Run setup_env.py first or pass explicit checkpoint paths."
         )
 
     # ── single-frame detection ────────────────────────────────────────────
@@ -172,23 +173,18 @@ class InferenceEngine:
     def _estimate_2d(self, img: np.ndarray, bbox: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return (keypoints (17,2), scores (17,)) for the given bbox crop."""
         from mmpose.apis import inference_topdown
-        from mmpose.structures import PoseDataSample
-        from mmengine.structures import InstanceData
 
-        # Build the bboxes structure expected by mmpose
-        inst = InstanceData()
-        inst.bboxes = np.array([bbox], dtype=np.float32)
-        inst.bbox_scores = np.array([1.0], dtype=np.float32)
-
-        results: list[PoseDataSample] = inference_topdown(
-            self._pose_model, img, bboxes=inst.bboxes, bbox_format="xyxy"
+        results = inference_topdown(
+            self._pose_model, img,
+            bboxes=np.array([bbox], dtype=np.float32),
+            bbox_format="xyxy",
         )
         if not results:
             return np.zeros((17, 2), dtype=np.float32), np.zeros(17, dtype=np.float32)
 
-        kps = results[0].pred_instances.keypoints[0]       # (17, 2)
+        kps = results[0].pred_instances.keypoints[0]           # (17, 2)
         scores = results[0].pred_instances.keypoint_scores[0]  # (17,)
-        return kps.astype(np.float32), scores.astype(np.float32)
+        return np.asarray(kps, dtype=np.float32), np.asarray(scores, dtype=np.float32)
 
     # ── video reader ──────────────────────────────────────────────────────
     @staticmethod
